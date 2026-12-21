@@ -1,0 +1,10 @@
+requests
+beautifulsoup4
+rapidfuzz
+python-whois
+ollama
+ddgs
+maigret
+sherlock-project
+holehe
+pyinstaller
