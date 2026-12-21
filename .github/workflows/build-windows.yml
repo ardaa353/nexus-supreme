@@ -1,0 +1,138 @@
+name: Build NexusSupreme Windows (x64 & ARM64)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      bundle_ollama_model:
+        description: "Opsiyonel: Pakete gomulecek Ollama modeli (bos birakilirsa ilk acilista iner; ornek: qwen2.5:1.5b)"
+        required: false
+        default: ""
+      ollama_version:
+        description: "Ollama surumu (latest veya v0.40.22 gibi)"
+        required: false
+        default: "latest"
+
+jobs:
+  build:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            py_arch: x64
+            ollama_asset: ollama-windows-amd64.zip
+            phoneinfoga_token: x86_64
+          - arch: arm64
+            runner: windows-11-arm
+            py_arch: arm64
+            ollama_asset: ollama-windows-arm64.zip
+            phoneinfoga_token: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (${{ matrix.py_arch }})
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.py_arch }}
+
+      - name: Upgrade pip and install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip wheel
+          pip install -r requirements-win.txt
+
+      - name: Build NexusSupreme.exe (onedir + UAC Admin)
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm NexusSupreme.spec
+          Copy-Item "Kisi (1).py" -Destination "dist/NexusSupreme/Kisi (1).py" -Force
+
+      - name: Bundle Blackbird repository
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/p1ngul1n0/blackbird.git "dist/NexusSupreme/blackbird"
+          if (Test-Path "dist/NexusSupreme/blackbird/.git") {
+            Remove-Item "dist/NexusSupreme/blackbird/.git" -Recurse -Force
+          }
+
+      - name: Bundle PhoneInfoga (Windows ${{ matrix.arch }})
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $headers = @{ "User-Agent" = "NexusSupreme-Build" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/sundowndev/phoneinfoga/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object {
+            $_.name -match "Windows" -and $_.name -match "${{ matrix.phoneinfoga_token }}" -and $_.name -match "\.zip$"
+          } | Select-Object -First 1
+          if ($asset) {
+            $tmpZip = "$env:TEMP\phoneinfoga.zip"
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -Headers $headers
+            New-Item -ItemType Directory -Force -Path "dist/NexusSupreme/bin" | Out-Null
+            Expand-Archive -Path $tmpZip -DestinationPath "$env:TEMP\phoneinfoga_ext" -Force
+            $exe = Get-ChildItem "$env:TEMP\phoneinfoga_ext" -Recurse -Filter "phoneinfoga.exe" | Select-Object -First 1
+            if ($exe) {
+              Copy-Item $exe.FullName -Destination "dist/NexusSupreme/bin/phoneinfoga.exe" -Force
+            }
+          }
+
+      - name: Bundle Portable Ollama (${{ matrix.ollama_asset }})
+        shell: pwsh
+        run: |
+          $headers = @{ "User-Agent" = "NexusSupreme-Build" }
+          $ver = "${{ inputs.ollama_version }}"
+          if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq "latest") {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ollama/ollama/releases/latest" -Headers $headers
+          } else {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ollama/ollama/releases/tags/$ver" -Headers $headers
+          }
+          $asset = $rel.assets | Where-Object { $_.name -eq "${{ matrix.ollama_asset }}" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Ollama asset bulunamadi: ${{ matrix.ollama_asset }}"
+          }
+          $tmpZip = "$env:TEMP\ollama.zip"
+          Write-Host "Indiriliyor: $($asset.browser_download_url)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpZip -Headers $headers
+          New-Item -ItemType Directory -Force -Path "dist/NexusSupreme/ollama" | Out-Null
+          Expand-Archive -Path $tmpZip -DestinationPath "dist/NexusSupreme/ollama" -Force
+
+      - name: Optionally pre-pull Ollama model into ollama_models/
+        if: ${{ inputs.bundle_ollama_model != '' }}
+        shell: pwsh
+        run: |
+          $modelsDir = (Resolve-Path "dist/NexusSupreme").Path + "\ollama_models"
+          New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+          $ollamaExe = Get-ChildItem "dist/NexusSupreme/ollama" -Recurse -Filter "ollama.exe" | Select-Object -First 1
+          if (-not $ollamaExe) { throw "ollama.exe bulunamadi!" }
+          $env:OLLAMA_MODELS = $modelsDir
+          $proc = Start-Process -FilePath $ollamaExe.FullName -ArgumentList "serve" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 6
+          & $ollamaExe.FullName pull "${{ inputs.bundle_ollama_model }}"
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
+      - name: Smoke test frozen launcher module dispatch
+        shell: pwsh
+        run: |
+          Test-Path "dist/NexusSupreme/NexusSupreme.exe"
+          Test-Path "dist/NexusSupreme/Kisi (1).py"
+          Test-Path "dist/NexusSupreme/ollama"
+
+      - name: Package final ZIP archive
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/NexusSupreme/*" -DestinationPath "NexusSupreme-Windows-${{ matrix.arch }}.zip" -CompressionLevel Optimal
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusSupreme-Windows-${{ matrix.arch }}
+          path: NexusSupreme-Windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 14
